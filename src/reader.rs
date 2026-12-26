@@ -125,6 +125,8 @@ pub struct ShapeIterator<'a, T: Read, S: ReadableShape> {
     source: &'a mut T,
     // Current position in bytes in the source.
     current_pos: usize,
+    // Whether the source may be somewhere else than at `current_pos`
+    needs_seek: bool,
     // How many bytes the header said there are in
     // the file.
     file_length: usize,
@@ -140,20 +142,22 @@ impl<T: Read + Seek, S: ReadableShape> Iterator for ShapeIterator<'_, T, S> {
         if self.current_pos >= self.file_length {
             None
         } else {
+            let mut start_pos = self.current_pos;
             if let Some(ref mut shapes_indices) = self.shapes_indices {
                 // Its 'safer' to seek to the shape offset when we have the `shx` file
                 // as some shapes may not be stored sequentially and may contain 'garbage'
                 // bytes between them
-                let start_pos = match shapes_indices.next()?.offset.checked_mul(2) {
-                    Some(pos) if pos >= 0 => pos,
+                start_pos = match shapes_indices.next()?.offset.checked_mul(2) {
+                    Some(pos) if pos >= 0 => pos as usize,
                     _ => return Some(Err(Error::InvalidShapeRecordSize)),
                 };
-                if start_pos != self.current_pos as i32 {
-                    if let Err(err) = self.source.seek(SeekFrom::Start(start_pos as u64)) {
-                        return Some(Err(err.into()));
-                    }
-                    self.current_pos = start_pos as usize;
+            }
+            if self.needs_seek || start_pos != self.current_pos {
+                if let Err(err) = self.source.seek(SeekFrom::Start(start_pos as u64)) {
+                    return Some(Err(err.into()));
                 }
+                self.current_pos = start_pos;
+                self.needs_seek = false;
             }
             let (hdr, shape) = match read_one_shape_as::<T, S>(self.source) {
                 Err(e) => return Some(Err(e)),
@@ -185,6 +189,7 @@ pub struct ShapeRecordIterator<
 > {
     shape_iter: ShapeIterator<'a, T, S>,
     record_iter: dbase::RecordIterator<'a, D, R>,
+    seek_error: Option<dbase::Error>,
 }
 
 impl<T: Read + Seek, D: Read + Seek, S: ReadableShape, R: dbase::ReadableRecord> Iterator
@@ -197,6 +202,9 @@ impl<T: Read + Seek, D: Read + Seek, S: ReadableShape, R: dbase::ReadableRecord>
             Err(e) => return Some(Err(e)),
             Ok(shp) => shp,
         };
+        if let Some(err) = self.seek_error.take() {
+            return Some(Err(err.into()));
+        }
 
         let record = match self.record_iter.next()? {
             Err(e) => return Some(Err(Error::DbaseError(e))),
@@ -213,6 +221,8 @@ pub struct ShapeReader<T> {
     source: T,
     header: header::Header,
     shapes_index: Option<Vec<ShapeIndex>>,
+    // Index of the shape at which the next iterator starts
+    start_index: usize,
 }
 
 impl<T: Read> ShapeReader<T> {
@@ -245,6 +255,7 @@ impl<T: Read> ShapeReader<T> {
             source,
             header,
             shapes_index: None,
+            start_index: 0,
         })
     }
 
@@ -275,6 +286,7 @@ impl<T: Read> ShapeReader<T> {
             source,
             header,
             shapes_index,
+            start_index: 0,
         })
     }
 
@@ -365,13 +377,20 @@ impl<T: Read + Seek> ShapeReader<T> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Starts at the first shape, or after [ShapeReader::seek] at the given one.
     pub fn iter_shapes_as<S: ReadableShape>(&mut self) -> ShapeIterator<'_, T, S> {
+        let start = std::mem::take(&mut self.start_index);
         ShapeIterator {
             _shape: std::marker::PhantomData,
             source: &mut self.source,
             current_pos: header::HEADER_SIZE as usize,
+            needs_seek: true,
             file_length: (self.header.file_length as usize) * 2,
-            shapes_indices: self.shapes_index.as_ref().map(|s| s.iter()),
+            shapes_indices: self
+                .shapes_index
+                .as_ref()
+                .map(|s| s[start.min(s.len())..].iter()),
         }
     }
 
@@ -436,6 +455,7 @@ impl<T: Read + Seek> ShapeReader<T> {
             if let Err(e) = self.seek(index) {
                 return Some(Err(e));
             }
+            self.start_index = 0;
 
             let (_, shape) = match read_one_shape_as::<T, S>(&mut self.source) {
                 Err(e) => return Some(Err(e)),
@@ -477,6 +497,7 @@ impl<T: Read + Seek> ShapeReader<T> {
                 Some(None) => return Err(Error::InvalidShapeRecordSize),
                 None => self.source.seek(SeekFrom::End(0)),
             }?;
+            self.start_index = index;
             Ok(())
         } else {
             Err(Error::MissingIndexFile)
@@ -560,9 +581,11 @@ impl<T: Read + Seek, D: Read + Seek> Reader<T, D> {
     pub fn iter_shapes_and_records_as<S: ReadableShape, R: dbase::ReadableRecord>(
         &mut self,
     ) -> ShapeRecordIterator<'_, T, D, S, R> {
+        let seek_error = self.dbase_reader.seek(self.shape_reader.start_index).err();
         ShapeRecordIterator {
             shape_iter: self.shape_reader.iter_shapes_as::<S>(),
             record_iter: self.dbase_reader.iter_records_as::<R>(),
+            seek_error,
         }
     }
 
